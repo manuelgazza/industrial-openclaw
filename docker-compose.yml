@@ -1,0 +1,131 @@
+# Industrial OpenClaw - Production Docker Compose
+# Self-healing, monitored, secure deployment
+
+services:
+  # Main OpenClaw Application
+  openclaw:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: openclaw-industrial
+    hostname: openclaw
+    
+    # Auto-restart policy (recovers from crashes)
+    restart: unless-stopped
+    
+    # Health monitoring
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://localhost:3000/health", "||", "exit", "1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    
+    # Environment variables (set these!)
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      # - OPENCLAW_API_KEY=your_key_here
+      # - DATABASE_URL=postgresql://user:pass@db:5432/openclaw
+    
+    # Resource limits (prevent runaway usage)
+    deploy:
+      resources:
+        limits:
+          cpus: '2'
+          memory: 2G
+        reservations:
+          cpus: '0.5'
+          memory: 512M
+    
+    # Volume mounts for persistence
+    volumes:
+      - openclaw-data:/home/openclaw/data
+      - openclaw-logs:/var/log/openclaw
+    
+    # Network isolation
+    networks:
+      - openclaw-net
+    
+    # Log rotation
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # Database (PostgreSQL)
+  postgres:
+    image: postgres:15-alpine
+    container_name: openclaw-db
+    restart: unless-stopped
+    environment:
+      - POSTGRES_USER=openclaw
+      - POSTGRES_PASSWORD=change_me_in_production
+      - POSTGRES_DB=openclaw
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks:
+      - openclaw-net
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U openclaw"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # Watchdog - monitors health and restarts services
+  watchdog:
+    image: alpine:latest
+    container_name: openclaw-watchdog
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: >
+      sh -c "
+        echo '🐕 Watchdog started...';
+        while true; do
+          sleep 30;
+          # Check if openclaw is healthy
+          STATUS=$(docker inspect --format='{{.State.Health.Status}}' openclaw-industrial 2>/dev/null || echo 'unknown');
+          if [ \"$STATUS\" != 'healthy' ]; then
+            echo \"⚠️ OpenClaw is $STATUS, attempting restart...\";
+            docker restart openclaw-industrial;
+          fi;
+        done
+      "
+    networks:
+      - openclaw-net
+    depends_on:
+      - openclaw
+
+  # Backup Service - daily snapshots
+  backup:
+    image: alpine:latest
+    container_name: openclaw-backup
+    restart: unless-stopped
+    volumes:
+      - openclaw-data:/data
+      - ./backups:/backups
+    command: >
+      sh -c "
+        echo '💾 Backup service started...';
+        while true; do
+          sleep 86400;  # Run daily
+          DATE=$$(date +%Y%m%d);
+          echo \"Creating backup: $$DATE\";
+          tar -czf /backups/openclaw-$$DATE.tar.gz /data 2>/dev/null || true;
+          # Keep only last 7 days
+          find /backups -name 'openclaw-*.tar.gz' -mtime +7 -delete;
+        done
+      "
+    networks:
+      - openclaw-net
+
+networks:
+  openclaw-net:
+    driver: bridge
+
+volumes:
+  openclaw-data:
+  openclaw-logs:
+  postgres-data:
